@@ -1,5 +1,6 @@
 from flask import request, render_template_string, redirect, session
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
 JST = timezone(timedelta(hours=9))
@@ -283,54 +284,62 @@ new Chart(document.getElementById('weightChart'), {
 def init_dashboard(app, db):
     app.secret_key = os.environ.get("SECRET_KEY", "salus-secret-2024")
 
-    def get_all_users(date_str, tab="active"):
-        users = []
-        user_docs = db.collection("users").stream()
-        for doc in user_docs:
-            user_id = doc.id
-            profile = doc.to_dict()
-            is_retired = profile.get("retired", False)
-            if tab == "active" and is_retired:
-                continue
-            if tab == "retired" and not is_retired:
-                continue
-            goal_doc = db.collection("goals").document(user_id).get()
-            goal = goal_doc.to_dict() if goal_doc.exists else {}
-            meals = list(db.collection("meals").document(user_id).collection(date_str).stream())
-            exercises = list(db.collection("exercises").document(user_id).collection(date_str).stream())
-            total_calories = sum(m.to_dict().get("calories", 0) for m in meals)
-            burned_calories = sum(e.to_dict().get("burned_calories", 0) for e in exercises)
-            net_calories = total_calories - burned_calories
-            goal_calories = goal.get("calories", 0)
-            percent = int(net_calories / goal_calories * 100) if goal_calories > 0 else 0
-            has_record = len(meals) > 0 or len(exercises) > 0
-            weight_doc = db.collection("weights").document(user_id).collection("records").document(date_str).get()
-            weight = weight_doc.to_dict().get("weight") if weight_doc.exists else None
-            if weight:
-                has_record = True
-            users.append({
-                "user_id": user_id,
-                "display_name": profile.get("display_name", "不明"),
-                "picture_url": profile.get("picture_url", ""),
-                "total_calories": total_calories,
-                "burned_calories": burned_calories,
-                "net_calories": net_calories,
-                "goal_calories": goal_calories,
-                "percent": percent,
-                "has_record": has_record,
-                "is_retired": is_retired,
-                "weight": weight
-            })
-        return users
-
-    def get_user_detail(user_id, date_str):
-        profile_doc = db.collection("users").document(user_id).get()
-        profile = profile_doc.to_dict() if profile_doc.exists else {}
-        meals = [doc.to_dict() for doc in db.collection("meals").document(user_id).collection(date_str).order_by("timestamp").stream()]
-        exercises = [doc.to_dict() for doc in db.collection("exercises").document(user_id).collection(date_str).order_by("timestamp").stream()]
+    def _user_summary(doc, date_str):
+        user_id = doc.id
+        profile = doc.to_dict()
+        is_retired = profile.get("retired", False)
         goal_doc = db.collection("goals").document(user_id).get()
         goal = goal_doc.to_dict() if goal_doc.exists else {}
+        meals = list(db.collection("meals").document(user_id).collection(date_str).stream())
+        exercises = list(db.collection("exercises").document(user_id).collection(date_str).stream())
+        total_calories = sum(m.to_dict().get("calories", 0) for m in meals)
+        burned_calories = sum(e.to_dict().get("burned_calories", 0) for e in exercises)
+        net_calories = total_calories - burned_calories
+        goal_calories = goal.get("calories", 0)
+        percent = int(net_calories / goal_calories * 100) if goal_calories > 0 else 0
+        has_record = len(meals) > 0 or len(exercises) > 0
         weight_doc = db.collection("weights").document(user_id).collection("records").document(date_str).get()
+        weight = weight_doc.to_dict().get("weight") if weight_doc.exists else None
+        if weight:
+            has_record = True
+        return {
+            "user_id": user_id,
+            "display_name": profile.get("display_name", "不明"),
+            "picture_url": profile.get("picture_url", ""),
+            "total_calories": total_calories,
+            "burned_calories": burned_calories,
+            "net_calories": net_calories,
+            "goal_calories": goal_calories,
+            "percent": percent,
+            "has_record": has_record,
+            "is_retired": is_retired,
+            "weight": weight
+        }
+
+    def get_all_users(date_str):
+        # Each user needs 4 independent Firestore round trips (goal/meals/
+        # exercises/weight); fetching them in parallel across users turns an
+        # otherwise N*4 sequential-request page load into ~4 request-widths.
+        user_docs = list(db.collection("users").stream())
+        if not user_docs:
+            return []
+        with ThreadPoolExecutor(max_workers=min(10, len(user_docs))) as pool:
+            return list(pool.map(lambda doc: _user_summary(doc, date_str), user_docs))
+
+    def get_user_detail(user_id, date_str):
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            profile_f = pool.submit(lambda: db.collection("users").document(user_id).get())
+            meals_f = pool.submit(lambda: list(db.collection("meals").document(user_id).collection(date_str).order_by("timestamp").stream()))
+            exercises_f = pool.submit(lambda: list(db.collection("exercises").document(user_id).collection(date_str).order_by("timestamp").stream()))
+            goal_f = pool.submit(lambda: db.collection("goals").document(user_id).get())
+            weight_f = pool.submit(lambda: db.collection("weights").document(user_id).collection("records").document(date_str).get())
+            profile_doc = profile_f.result()
+            meals = [doc.to_dict() for doc in meals_f.result()]
+            exercises = [doc.to_dict() for doc in exercises_f.result()]
+            goal_doc = goal_f.result()
+            weight_doc = weight_f.result()
+        profile = profile_doc.to_dict() if profile_doc.exists else {}
+        goal = goal_doc.to_dict() if goal_doc.exists else {}
         weight = weight_doc.to_dict().get("weight") if weight_doc.exists else None
         total_calories = sum(m.get("calories", 0) for m in meals)
         burned_calories = sum(e.get("burned_calories", 0) for e in exercises)
@@ -348,27 +357,28 @@ def init_dashboard(app, db):
             "net_calories": net_calories
         }
 
+    def _day_chart_data(user_id, d):
+        date_str = d.strftime("%Y-%m-%d")
+        meals = list(db.collection("meals").document(user_id).collection(date_str).stream())
+        exercises = list(db.collection("exercises").document(user_id).collection(date_str).stream())
+        intake = sum(m.to_dict().get("calories", 0) for m in meals)
+        burned = sum(e.to_dict().get("burned_calories", 0) for e in exercises)
+        weight_doc = db.collection("weights").document(user_id).collection("records").document(date_str).get()
+        weight = weight_doc.to_dict().get("weight") if weight_doc.exists else None
+        return d.strftime("%m/%d"), intake, burned, intake - burned, weight
+
     def get_chart_data(user_id):
-        labels = []
-        intake_data = []
-        burned_data = []
-        net_data = []
-        weight_data = []
         now = datetime.now(JST)
-        for i in range(6, -1, -1):
-            d = now - timedelta(days=i)
-            date_str = d.strftime("%Y-%m-%d")
-            labels.append(d.strftime("%m/%d"))
-            meals = list(db.collection("meals").document(user_id).collection(date_str).stream())
-            exercises = list(db.collection("exercises").document(user_id).collection(date_str).stream())
-            intake = sum(m.to_dict().get("calories", 0) for m in meals)
-            burned = sum(e.to_dict().get("burned_calories", 0) for e in exercises)
-            intake_data.append(intake)
-            burned_data.append(burned)
-            net_data.append(intake - burned)
-            weight_doc = db.collection("weights").document(user_id).collection("records").document(date_str).get()
-            weight = weight_doc.to_dict().get("weight") if weight_doc.exists else None
-            weight_data.append(weight)
+        days = [now - timedelta(days=i) for i in range(6, -1, -1)]
+        # 7 days x 3 collections each -- fetch all days in parallel instead of
+        # 21 sequential round trips.
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            results = list(pool.map(lambda d: _day_chart_data(user_id, d), days))
+        labels = [r[0] for r in results]
+        intake_data = [r[1] for r in results]
+        burned_data = [r[2] for r in results]
+        net_data = [r[3] for r in results]
+        weight_data = [r[4] for r in results]
         return labels, intake_data, burned_data, net_data, weight_data
 
     @app.route("/dashboard/login", methods=["GET", "POST"])
@@ -392,9 +402,12 @@ def init_dashboard(app, db):
         now = datetime.now(JST)
         selected_date = request.args.get("date", now.strftime("%Y-%m-%d"))
         tab = request.args.get("tab", "active")
-        all_users_active = get_all_users(selected_date, "active")
-        all_users_retired = get_all_users(selected_date, "retired")
-        users = get_all_users(selected_date, tab)
+        # One fetch of every user's summary for the day, instead of doing it
+        # three times over (once per tab count, once for the active tab).
+        all_users = get_all_users(selected_date)
+        active_users = [u for u in all_users if not u["is_retired"]]
+        retired_users = [u for u in all_users if u["is_retired"]]
+        users = retired_users if tab == "retired" else active_users
         try:
             d = datetime.strptime(selected_date, "%Y-%m-%d")
             selected_date_jp = d.strftime("%Y年%m月%d日")
@@ -405,8 +418,8 @@ def init_dashboard(app, db):
             selected_date=selected_date,
             selected_date_jp=selected_date_jp,
             tab=tab,
-            active_count=len(all_users_active),
-            retired_count=len(all_users_retired)
+            active_count=len(active_users),
+            retired_count=len(retired_users)
         )
 
     @app.route("/dashboard/user/<user_id>")

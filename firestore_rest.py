@@ -11,6 +11,7 @@ main.py / dashboard.py からは、これまでの
 import json
 import random
 import string
+import threading
 import time
 
 import requests
@@ -154,14 +155,19 @@ class FirestoreRestClient:
         )
         self._documents_base = f"{_BASE}/projects/{self._project_id}/databases/(default)/documents"
         self._session = requests.Session()
+        # The dashboard fires requests through this client from several
+        # threads at once; google-auth's Credentials.refresh() isn't
+        # documented thread-safe, so serialize just the (rare) refresh check.
+        self._creds_lock = threading.Lock()
 
     def collection(self, collection_id):
         return CollectionRef(self, [collection_id])
 
     def _headers(self):
-        if not self._creds.valid:
-            self._creds.refresh(Request())
-        return {"Authorization": f"Bearer {self._creds.token}"}
+        with self._creds_lock:
+            if not self._creds.valid:
+                self._creds.refresh(Request())
+            return {"Authorization": f"Bearer {self._creds.token}"}
 
     def _request(self, method, url, **kwargs):
         for attempt in range(3):
